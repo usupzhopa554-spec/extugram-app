@@ -1,0 +1,149 @@
+name: Build extugram
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: extugram
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      # Версия exteraless, на которой основан проект (для справки).
+      UPSTREAM_COMMIT: 996db78c7bba8c6fc4e33d85ede9db21141aa12a
+      NATIVE_TARGET: arm64-v8a
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_HARDLINK: "true"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_MAXSIZE: "2G"
+    steps:
+      - name: Check secrets
+        env:
+          APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          APP_HASH: ${{ secrets.TELEGRAM_APP_HASH }}
+        run: |
+          if ! [[ "$APP_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Секрет TELEGRAM_APP_ID не задан или это не число"
+            exit 1
+          fi
+          if ! [[ "$APP_HASH" =~ ^[0-9a-f]{32}$ ]]; then
+            echo "::error::Секрет TELEGRAM_APP_HASH не задан или неверный (нужно 32 символа, без пробелов)"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Point Chaquopy at that Python
+        run: echo "CHAQUOPY_BUILD_PYTHON=$(which python3.11 || which python)" >> $GITHUB_ENV
+
+      - name: Set up Ccache
+        uses: hendrikmuhs/ccache-action@v1.2.23
+        with:
+          key: android-ndk
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "build-tools;36.0.0 ndk;27.2.12479018 platforms;android-37.0"
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes nasm
+
+      - name: Configure build
+        env:
+          APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          APP_HASH: ${{ secrets.TELEGRAM_APP_HASH }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          {
+            echo "sdk.dir=${ANDROID_HOME}"
+            echo "TELEGRAM_APP_ID=${APP_ID}"
+            echo "TELEGRAM_APP_HASH=${APP_HASH}"
+          } > local.properties
+          MEMORY_GB=$(awk '/MemTotal/ {print int($2 / 1024 / 1024)}' /proc/meminfo)
+          if [ "$MEMORY_GB" -ge 12 ]; then HEAP=8G; else HEAP=5G; fi
+          sed -i '/^org\.gradle\.jvmargs=/d' gradle.properties
+          echo "org.gradle.jvmargs=-Xmx${HEAP} -XX:MaxMetaspaceSize=2G -XX:+UseParallelGC -Dfile.encoding=UTF-8" >> gradle.properties
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d > TMessagesProj/release.keystore
+          else
+            echo "::warning::SIGNING_KEY не задан: APK подпишется временным ключом и не обновится поверх старого"
+          fi
+
+      - name: Build APK
+        env:
+          COMMIT_ID: ${{ env.UPSTREAM_COMMIT }}
+          KEYSTORE_PASS: ${{ secrets.SIGNING_PASSWORD }}
+          ALIAS_NAME: extugram
+          ALIAS_PASS: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          set -o pipefail
+          export BUILD_TIMESTAMP=$(date +%s)
+          ./gradlew TMessagesProj:assembleRelease --stacktrace 2>&1 | tee build.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          {
+            echo '### Ошибки сборки'
+            echo '```'
+            grep -E -A4 'error:|^e: |What went wrong|FAILED' build.log | head -150
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: extugram-apk
+          path: TMessagesProj/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
+            TMessagesProj/build/outputs/apk/release/*.apk \
+            --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "extugram build ${GITHUB_RUN_NUMBER}" \
+            --notes "extugram, основан на exteraless (GPL-3.0): https://github.com/exteraless/exteraless/tree/${UPSTREAM_COMMIT}"
